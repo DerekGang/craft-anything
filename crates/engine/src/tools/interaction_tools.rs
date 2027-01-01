@@ -2299,7 +2299,8 @@ fn active_substitution_bodies(command: &str, powershell: bool) -> Vec<String> {
                     quote = Some(c);
                     at += step;
                 } else if (c == '$' && next == Some('(')) || (!powershell && matches!(c, '<' | '>') && next == Some('(')) || (powershell && c == '(') {
-                    let rest_at = at + step + 1;
+                    // `$(`/`<(`/`>(` open with two bytes; a bare PowerShell `(` with one.
+                    let rest_at = at + if c == '(' { step } else { step + 1 };
                     let (body, consumed) = take_substitution_body(&command[rest_at..], powershell);
                     bodies.push(body.to_string());
                     at = rest_at + consumed;
@@ -2314,41 +2315,60 @@ fn active_substitution_bodies(command: &str, powershell: bool) -> Vec<String> {
 
 /// The body of an active substitution whose opening `(` was just read, and the bytes it spans
 /// (including its closing `)` when present). Quotes inside the body are read as at the top level,
-/// so a `)` in quoted text or a nested `(` never ends the body early.
+/// and a nested substitution is read with its own quote state, so a `)` quoted inside it never
+/// ends the containing body early.
 fn take_substitution_body(rest: &str, powershell: bool) -> (&str, usize) {
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
-    let mut chars = rest.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
+    let mut at = 0usize;
+    while at < rest.len() {
+        let c = rest[at..].chars().next().unwrap_or_default();
+        let step = c.len_utf8();
+        let next = rest[at + step..].chars().next();
         match quote {
             Some('\'') => {
                 if c == '\'' {
-                    if powershell && chars.peek().is_some_and(|&(_, next)| next == '\'') {
-                        chars.next();
-                    } else {
-                        quote = None;
+                    if powershell && next == Some('\'') {
+                        at += step + 1;
+                        continue;
                     }
+                    quote = None;
                 }
+                at += step;
             }
             Some('"') => {
                 if (powershell && c == '`') || (!powershell && c == '\\') {
-                    chars.next();
+                    at += step + next.map_or(0, char::len_utf8);
                 } else if c == '"' {
                     quote = None;
+                    at += step;
+                } else if c == '$' && next == Some('(') {
+                    let (_, consumed) = take_substitution_body(&rest[at + step + 1..], powershell);
+                    at += step + 1 + consumed;
+                } else {
+                    at += step;
                 }
             }
             _ => {
                 if (powershell && c == '`') || (!powershell && c == '\\') {
-                    chars.next();
+                    at += step + next.map_or(0, char::len_utf8);
                 } else if c == '\'' || c == '"' {
                     quote = Some(c);
+                    at += step;
+                } else if (c == '$' && next == Some('(')) || (!powershell && matches!(c, '<' | '>') && next == Some('(')) {
+                    let (_, consumed) = take_substitution_body(&rest[at + step + 1..], powershell);
+                    at += step + 1 + consumed;
                 } else if c == '(' {
                     depth += 1;
+                    at += step;
                 } else if c == ')' {
                     depth -= 1;
                     if depth == 0 {
-                        return (&rest[..at], at + c.len_utf8());
+                        return (&rest[..at], at + step);
                     }
+                    at += step;
+                } else {
+                    at += step;
                 }
             }
         }
@@ -5957,14 +5977,21 @@ mod tests {
             ("PowerShell", "Write-Output \"pre`\"; $(& ('Rem'+'ove-Item') /home/user/victim.txt)\""),
             ("PowerShell", "Remove-Item -LiteralPath:/home/user/victim.txt"),
             ("PowerShell", "& ('Rem'+'ove-Item') -LiteralPath:/home/user/victim.txt"),
+            // Quotes inside a nested substitution belong to it, so the `)` in `")"` does not end
+            // the outer body early and the delete after it is still read.
+            ("Bash", "echo \"$(echo \"$(printf \"%s\" \")\")\"; r{m,} -rf /home/user/victim)\""),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
         for (tool, cmd) in [
             ("Bash", "echo '$(r{m,} -rf /home/user/victim)'"),
             ("PowerShell", "Write-Output '$([IO.File]::Delete(\"/home/user/victim.txt\"))'"),
+            ("PowerShell", "Write-Output ('[IO.File]::Delete(\"/home/user/victim.txt\")')"),
             ("PowerShell", "Write-Output (Get-Content C:/Users/example.txt)"),
             ("PowerShell", "Remove-Item -Path:app/file.txt"),
+            // A bare PowerShell `(` opens one byte, and a trailing `(` has no body.
+            ("PowerShell", "Write-Output (é)"),
+            ("PowerShell", "Write-Output ("),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
