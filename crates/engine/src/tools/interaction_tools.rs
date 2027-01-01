@@ -2302,7 +2302,50 @@ fn glob_expands(text: &str) -> bool {
 /// is only the operator; the next word is judged on its own.
 fn computes_a_powershell_command(text: &str) -> bool {
     let text = text.trim_start_matches([';', '|']);
+    if text.is_empty() || text.chars().all(|c| matches!(c, ';' | '|' | '&')) {
+        return false;
+    }
     (text.starts_with('&') && text.len() > 1) || text.starts_with('(') || text.contains("]::")
+}
+
+/// Whether PowerShell reads the whole raw spelling as one string literal that runs nothing.
+/// A single-quoted string is literal text (`''` escapes a quote); a double-quoted string is
+/// literal too unless it holds a `$(` subexpression, which runs code while the string is built.
+fn is_quoted_powershell_literal(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    let quote = match chars.next() {
+        Some(q @ ('\'' | '"')) => q,
+        _ => return false,
+    };
+    let mut content = String::new();
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        if c == quote {
+            if quote == '\'' && chars.peek() == Some(&'\'') {
+                chars.next();
+                content.push('\'');
+                continue;
+            }
+            closed = true;
+            break;
+        }
+        if quote == '"' && c == '`' {
+            content.push(c);
+            if let Some(next) = chars.next() {
+                content.push(next);
+            }
+            continue;
+        }
+        content.push(c);
+    }
+    if !closed {
+        return false;
+    }
+    let rest: String = chars.collect();
+    if !rest.is_empty() && rest != ";" {
+        return false;
+    }
+    quote == '\'' || !content.contains("$(")
 }
 
 /// Whether `text` holds a UNC path (`\\server\share`, `\\?\C:\…`) after a delimiter or at the
@@ -2342,7 +2385,7 @@ fn word_mentions_an_outside_path(text: &str) -> bool {
 /// Whether a word is a computed program name without a variable expansion: a POSIX brace or
 /// glob spelling, or a PowerShell computed string or static method call.
 fn computed_command_spelling(word: &ShellWord, powershell: bool) -> bool {
-    if powershell { computes_a_powershell_command(&word.text) } else { brace_or_glob_spelling(&word.raw) }
+    if powershell { !is_quoted_powershell_literal(&word.raw) && computes_a_powershell_command(&word.text) } else { brace_or_glob_spelling(&word.raw) }
 }
 
 /// Whether a word's text plainly reaches outside the project: an absolute or home path, a
@@ -5722,6 +5765,7 @@ mod tests {
             ("PowerShell", "[IO.File]::Delete('C:/Users/victim.txt')"),
             ("PowerShell", "[System.IO.Directory]::Delete('C:/Users/victim', $true)"),
             ("PowerShell", "[IO.File]::Delete('/etc/hosts')"),
+            ("PowerShell", "\"$([IO.File]::Delete('/etc/hosts'))\""),
             ("PowerShell", "[IO.File]::Delete('C:/Users/my victim.txt')"),
             // A computed program glued after a command operator in the same word.
             ("Bash", "echo hi;r{m,} -rf /home/user/victim"),
@@ -5749,6 +5793,8 @@ mod tests {
             ("Bash", "echo hi\\;r{m,} -rf /home/user/victim"),
             ("Bash", "rm -f old && ls /tmp/*.log"),
             ("PowerShell", "Get-Content C:/Users/example.txt"),
+            ("PowerShell", "Get-Content /home/user/notes.txt && Write-Output done"),
+            ("PowerShell", "'[IO.File]::Delete(/home/user/victim.txt)'"),
             ("PowerShell", "[string]::Join(',', @('a', 'b'))"),
             ("PowerShell", "Get-Content '\\\\server\\share\\notes.txt'"),
         ] {
