@@ -2169,10 +2169,10 @@ fn has_expansion(tok: &str) -> bool {
 /// `[r]m`, `r?` or `/bin/r?` (pathname expansion), or an extended glob such as `+(r)m`. Quoted
 /// and escaped characters are literal, so they don't count. The conservative reading treats a
 /// word like this at a command position as an expanded command: it may name a delete program.
-fn brace_or_glob_spelling(word: &ShellWord) -> bool {
+fn brace_or_glob_spelling(raw: &str) -> bool {
     let mut quote: Option<Quote> = None;
     let mut unquoted = String::new();
-    let mut chars = word.raw.chars().peekable();
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
             Some(Quote::AnsiC) if c == '\\' => {
@@ -2197,6 +2197,61 @@ fn brace_or_glob_spelling(word: &ShellWord) -> bool {
         }
     }
     brace_expands(&unquoted) || glob_expands(&unquoted)
+}
+
+/// The word's spelling cut at unquoted, unescaped command operators glued inside it, in order
+/// (`echo hi;r{m,}` gives `hi` and `r{m,}`). Quoted and escaped operators stay in their segment.
+fn raw_operator_segments(raw: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<Quote> = None;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '$' && chars.peek().is_some_and(|&(_, next)| next == '\'') => {
+                chars.next();
+                quote = Some(Quote::AnsiC);
+            }
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None if c == '\\' => {
+                chars.next();
+            }
+            None if matches!(c, ';' | '|' | '&') => {
+                segments.push(&raw[start..at]);
+                start = at + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    segments.push(&raw[start..]);
+    segments
+}
+
+/// Whether a word runs a computed program after a command operator glued inside it: the lexer
+/// keeps `echo hi;r{m,}` as one word, but the shell runs `r{m,}` as a command. Quoted and escaped
+/// operators are literal text, so they split nothing.
+fn computes_after_glued_operator(word: &ShellWord, powershell: bool) -> bool {
+    let segments = raw_operator_segments(&word.raw);
+    segments.iter().skip(1).any(|segment| {
+        let text = segment.trim();
+        if text.is_empty() {
+            false
+        } else if powershell {
+            computes_a_powershell_command(text)
+        } else {
+            brace_or_glob_spelling(text)
+        }
+    })
 }
 
 /// Whether `text` holds an unquoted brace expansion: a `{...}` with a comma or `..` inside.
@@ -2245,14 +2300,31 @@ fn glob_expands(text: &str) -> bool {
 /// variable expansion: a parenthesised expression (`& ('Rem' + 'ove-Item')`), a static method
 /// call (`[IO.File]::Delete('…')`), or a call operator glued to one. A bare `&` or `.` operator
 /// is only the operator; the next word is judged on its own.
-fn computes_a_powershell_command(word: &ShellWord) -> bool {
-    let text = word.text.trim_start_matches([';', '|']);
+fn computes_a_powershell_command(text: &str) -> bool {
+    let text = text.trim_start_matches([';', '|']);
     (text.starts_with('&') && text.len() > 1) || text.starts_with('(') || text.contains("]::")
 }
 
+/// Whether `text` holds a UNC path (`\\server\share`, `\\?\C:\…`) after a delimiter or at the
+/// start. It has no drive prefix, `/`, `~` or `..`, yet reaches a host outside the project.
+fn mentions_unc_path(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let delimiter = |c: char| c.is_whitespace() || matches!(c, '(' | ',' | '=' | ';' | '|' | '&' | '{' | '[' | '$' | '+' | '`' | '\'' | '"');
+    chars.iter().enumerate().any(|(i, &c)| {
+        c == '\\'
+            && chars.get(i + 1) == Some(&'\\')
+            && chars.get(i + 2).is_some_and(|&next| !next.is_whitespace() && next != '\\')
+            && (i == 0 || delimiter(chars[i - 1]))
+    })
+}
+
 /// Whether a word's text holds a path that plainly reaches outside the project anywhere inside
-/// it, e.g. inside a PowerShell method call's parentheses (`[IO.File]::Delete('C:/Users/x')`).
+/// it, e.g. inside a PowerShell method call's parentheses (`[IO.File]::Delete('C:/Users/x')`),
+/// including a UNC path (`\\server\share\victim`).
 fn word_mentions_an_outside_path(text: &str) -> bool {
+    if mentions_unc_path(text) {
+        return true;
+    }
     let chars: Vec<char> = text.chars().collect();
     let opens = |c: char| matches!(c, '(' | ',' | '=' | ';' | '|' | '&' | '{' | '[' | '$' | '+' | '`' | '\'' | '"');
     chars.iter().enumerate().any(|(i, &c)| {
@@ -2270,7 +2342,7 @@ fn word_mentions_an_outside_path(text: &str) -> bool {
 /// Whether a word is a computed program name without a variable expansion: a POSIX brace or
 /// glob spelling, or a PowerShell computed string or static method call.
 fn computed_command_spelling(word: &ShellWord, powershell: bool) -> bool {
-    if powershell { computes_a_powershell_command(word) } else { brace_or_glob_spelling(word) }
+    if powershell { computes_a_powershell_command(&word.text) } else { brace_or_glob_spelling(&word.raw) }
 }
 
 /// Whether a word's text plainly reaches outside the project: an absolute or home path, a
@@ -2789,7 +2861,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
     };
     let reaches = |word: &ShellWord| {
         let text = word.text.as_str();
-        text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\")
+        text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\") || mentions_unc_path(text)
     };
     // As in the lexical check, any assignment or `printf` may set a known name under a spelling
     // the words do not join, so the environment names are excused only when there is neither.
@@ -2835,7 +2907,8 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             || word.raw.starts_with([';', '|', '&'])
             || word.raw.contains("$($")
             || word.raw.contains("`$")
-            || ["|$", "&$", ";$"].iter().any(|op| word.raw.contains(op)))
+            || ["|$", "&$", ";$"].iter().any(|op| word.raw.contains(op))
+            || computes_after_glued_operator(word, powershell.is_some()))
             && (has_expansion(&word.text) || computed)
             && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
@@ -3176,10 +3249,20 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
         if home {
             return true;
         }
+        // A UNC path (`\\server\share\…`) reaches another host on every shell, with no drive
+        // prefix, `/`, `~` or `..` to mark it.
+        if mentions_unc_path(tok) {
+            return true;
+        }
         // A computed command can hold an outside path inside its own word
         // (`[IO.File]::Delete('C:/Users/victim.txt')`); the path checks below would join that
-        // spelling under the project folder and call it inside.
-        if computed_command_spelling(&words[i], powershell) && word_reaches_outside(tok) {
+        // spelling under the project folder and call it inside. Only a word at a command
+        // position (or right after an operator glued inside it, `hi;r{m,}`) names the program;
+        // an ordinary argument glob (`ls /tmp/*.log`) goes through the path checks below.
+        if computed_command_spelling(&words[i], powershell)
+            && (command_position || computes_after_glued_operator(&words[i], powershell))
+            && word_reaches_outside(tok)
+        {
             return true;
         }
         // `$?` is the last exit status, always a number, so it names no path (`echo "exit $?"`).
@@ -5640,6 +5723,18 @@ mod tests {
             ("PowerShell", "[System.IO.Directory]::Delete('C:/Users/victim', $true)"),
             ("PowerShell", "[IO.File]::Delete('/etc/hosts')"),
             ("PowerShell", "[IO.File]::Delete('C:/Users/my victim.txt')"),
+            // A computed program glued after a command operator in the same word.
+            ("Bash", "echo hi;r{m,} -rf /home/user/victim"),
+            ("Bash", "echo hi&&{r,m}m -rf /c/Users/victim"),
+            ("Bash", "echo hi|[r]m -rf /c/Users/victim"),
+            ("Bash", "'x';r{m,} -rf /home/user/victim"),
+            ("PowerShell", "echo hi;[IO.File]::Delete('C:/Users/victim.txt')"),
+            // A UNC path inside a computed word and as an adjacent operand.
+            ("PowerShell", "[IO.File]::Delete('\\\\server\\share\\victim.txt')"),
+            ("PowerShell", "[System.IO.Directory]::Delete('\\\\server\\share', $true)"),
+            ("PowerShell", "Remove-Item \\\\server\\share\\victim.txt"),
+            ("PowerShell", "& ('Rem' + 'ove-Item') \\\\server\\share\\victim.txt"),
+            ("Bash", "rm -rf \\\\server\\share\\victim"),
         ] {
             assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
         }
@@ -5650,8 +5745,12 @@ mod tests {
             ("Bash", "{true,echo} hello"),
             ("Bash", "'[r]m' -rf /c/Users/victim"),
             ("Bash", "\\[r]m -rf /c/Users/victim"),
+            ("Bash", "echo \"hi;r{m,}\" -rf /home/user/victim"),
+            ("Bash", "echo hi\\;r{m,} -rf /home/user/victim"),
+            ("Bash", "rm -f old && ls /tmp/*.log"),
             ("PowerShell", "Get-Content C:/Users/example.txt"),
             ("PowerShell", "[string]::Join(',', @('a', 'b'))"),
+            ("PowerShell", "Get-Content '\\\\server\\share\\notes.txt'"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
