@@ -2164,6 +2164,121 @@ fn has_expansion(tok: &str) -> bool {
     tok.contains(['$', '`']) || tok.matches('%').nth(1).is_some()
 }
 
+/// Whether a POSIX shell word is written with an unquoted brace or glob expansion that can
+/// compute the program it names without a `$` expansion: `r{m,}` or `{r,m}m` (brace expansion),
+/// `[r]m`, `r?` or `/bin/r?` (pathname expansion), or an extended glob such as `+(r)m`. Quoted
+/// and escaped characters are literal, so they don't count. The conservative reading treats a
+/// word like this at a command position as an expanded command: it may name a delete program.
+fn brace_or_glob_spelling(word: &ShellWord) -> bool {
+    let mut quote: Option<Quote> = None;
+    let mut unquoted = String::new();
+    let mut chars = word.raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(Quote::AnsiC) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::AnsiC | Quote::Single) if c == '\'' => quote = None,
+            Some(Quote::Double) if c == '\\' => {
+                chars.next();
+            }
+            Some(Quote::Double) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '$' && chars.peek() == Some(&'\'') => {
+                chars.next();
+                quote = Some(Quote::AnsiC);
+            }
+            None if c == '\'' => quote = Some(Quote::Single),
+            None if c == '"' => quote = Some(Quote::Double),
+            None if c == '\\' => {
+                chars.next();
+            }
+            None => unquoted.push(c),
+        }
+    }
+    brace_expands(&unquoted) || glob_expands(&unquoted)
+}
+
+/// Whether `text` holds an unquoted brace expansion: a `{...}` with a comma or `..` inside.
+fn brace_expands(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for (start, &c) in chars.iter().enumerate() {
+        if c != '{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut choice = false;
+        for (at, &c) in chars.iter().enumerate().skip(start) {
+            match c {
+                '{' => depth += 1,
+                ',' if depth == 1 => choice = true,
+                '.' if depth == 1 && chars.get(at + 1) == Some(&'.') => choice = true,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if choice {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `text` holds an unquoted glob that could change the word: `*`, `?`, a bracket
+/// expression `[abc]`, or an extended pattern such as `+(r)`.
+fn glob_expands(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| match c {
+        '*' | '?' => true,
+        '[' => chars.iter().skip(i + 1).any(|&c| c == ']'),
+        '+' | '@' | '!' => chars.get(i + 1) == Some(&'('),
+        _ => false,
+    })
+}
+
+/// Whether a PowerShell word is an expression that computes the command it names without a
+/// variable expansion: a parenthesised expression (`& ('Rem' + 'ove-Item')`), a static method
+/// call (`[IO.File]::Delete('…')`), or a call operator glued to one. A bare `&` or `.` operator
+/// is only the operator; the next word is judged on its own.
+fn computes_a_powershell_command(word: &ShellWord) -> bool {
+    let text = word.text.trim_start_matches([';', '|']);
+    (text.starts_with('&') && text.len() > 1) || text.starts_with('(') || text.contains("]::")
+}
+
+/// Whether a word's text holds a path that plainly reaches outside the project anywhere inside
+/// it, e.g. inside a PowerShell method call's parentheses (`[IO.File]::Delete('C:/Users/x')`).
+fn word_mentions_an_outside_path(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let opens = |c: char| matches!(c, '(' | ',' | '=' | ';' | '|' | '&' | '{' | '[' | '$' | '+' | '`' | '\'' | '"');
+    chars.iter().enumerate().any(|(i, &c)| {
+        let after_delimiter = i == 0 || opens(chars[i - 1]);
+        if (c == '/' || c == '~') && after_delimiter {
+            return true;
+        }
+        c.is_ascii_alphabetic()
+            && chars.get(i + 1) == Some(&':')
+            && matches!(chars.get(i + 2), Some('/') | Some('\\'))
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+    })
+}
+
+/// Whether a word is a computed program name without a variable expansion: a POSIX brace or
+/// glob spelling, or a PowerShell computed string or static method call.
+fn computed_command_spelling(word: &ShellWord, powershell: bool) -> bool {
+    if powershell { computes_a_powershell_command(word) } else { brace_or_glob_spelling(word) }
+}
+
+/// Whether a word's text plainly reaches outside the project: an absolute or home path, a
+/// climbing path, a drive path, or such a path inside the word (a PowerShell method call).
+fn word_reaches_outside(text: &str) -> bool {
+    text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\") || word_mentions_an_outside_path(text)
+}
+
 /// Whether a command starts a background list with `&`: a `&` outside quotes that isn't the
 /// second half of `&&` or the `&` of a `>&`/`<&` redirection.
 fn has_background(command: &str) -> bool {
@@ -2704,6 +2819,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             })
     };
     words.iter().enumerate().any(|(i, word)| {
+        let computed = computed_command_spelling(word, powershell.is_some());
         // A word starting with an unquoted `;` (`'x' ;$f.Delete()`) starts a statement too.
         (i == 0
             || separator(&words[i - 1])
@@ -2720,10 +2836,11 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             || word.raw.contains("$($")
             || word.raw.contains("`$")
             || ["|$", "&$", ";$"].iter().any(|op| word.raw.contains(op)))
-            && has_expansion(&word.text)
+            && (has_expansion(&word.text) || computed)
             && !printed_value(i, word)
             && !powershell.is_some_and(|raw| powershell_value(raw, words, i))
-            && words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+            && (words.iter().enumerate().any(|(j, other)| j != i && reaches(other))
+                || (computed && (reaches(word) || word_mentions_an_outside_path(&word.text))))
     })
 }
 
@@ -3057,6 +3174,12 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
         let lower = tok.to_ascii_lowercase();
         let home = tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
         if home {
+            return true;
+        }
+        // A computed command can hold an outside path inside its own word
+        // (`[IO.File]::Delete('C:/Users/victim.txt')`); the path checks below would join that
+        // spelling under the project folder and call it inside.
+        if computed_command_spelling(&words[i], powershell) && word_reaches_outside(tok) {
             return true;
         }
         // `$?` is the last exit status, always a number, so it names no path (`echo "exit $?"`).
@@ -5487,6 +5610,48 @@ mod tests {
             ("Bash", "cmake -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS .."),
             ("Bash", "cd $(dirname $0)/.. && make"),
             ("Bash", "tar -czf /tmp/out.tgz -C . $FILES"),
+        ] {
+            assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
+        }
+    }
+
+    /// A program name computed without a `$` expansion is read conservatively as an expanded
+    /// command (#3463): a POSIX brace or glob spelling (`r{m,}` is `rm`), or a PowerShell
+    /// computed string or static method call (`[IO.File]::Delete(…)`). Beside an outside path
+    /// each is refused as a delete; a literal command, a quoted/escaped glob, a brace group or
+    /// a computed word with nothing outside is still an ordinary command.
+    #[test]
+    fn a_computed_program_name_is_read_as_an_expanded_command() {
+        let (_d, w) = ws();
+        let kinds = |tool: &str, cmd: &str| kinds_of(Some(&w), tool, &json!({"command": cmd}));
+        for (tool, cmd) in [
+            ("Bash", "r{m,} -rf /c/Users/victim"),
+            ("Bash", "{r,m}m -rf /c/Users/victim"),
+            ("Bash", "r{m,ead} -rf /home/user/victim"),
+            ("Bash", "[r]m -rf /c/Users/victim"),
+            ("Bash", "r? -rf /c/Users/victim"),
+            ("Bash", "/bin/r? -rf /c/Users/victim"),
+            ("Bash", "/bin/r* -rf /home/user/victim"),
+            ("Bash", "/bin/+(r)m -rf /home/user/victim"),
+            ("PowerShell", "& ('Rem' + 'ove-Item') C:/Users/victim"),
+            ("PowerShell", "& ('Remove' + '-Item') C:/Users/victim"),
+            ("PowerShell", "&('Rem'+'ove-Item') C:/Users/victim"),
+            ("PowerShell", "[IO.File]::Delete('C:/Users/victim.txt')"),
+            ("PowerShell", "[System.IO.Directory]::Delete('C:/Users/victim', $true)"),
+            ("PowerShell", "[IO.File]::Delete('/etc/hosts')"),
+            ("PowerShell", "[IO.File]::Delete('C:/Users/my victim.txt')"),
+        ] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [
+            ("Bash", "echo x; { echo hi; }"),
+            ("Bash", "echo {a,b} /c/Users/example"),
+            ("Bash", "ls [a-z]*.txt /c/Users/example"),
+            ("Bash", "{true,echo} hello"),
+            ("Bash", "'[r]m' -rf /c/Users/victim"),
+            ("Bash", "\\[r]m -rf /c/Users/victim"),
+            ("PowerShell", "Get-Content C:/Users/example.txt"),
+            ("PowerShell", "[string]::Join(',', @('a', 'b'))"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
