@@ -2254,6 +2254,108 @@ fn computes_after_glued_operator(word: &ShellWord, powershell: bool) -> bool {
     })
 }
 
+/// The bodies of the active substitutions in `command`, each as a command text of its own: POSIX
+/// `$(…)`, `<(…)` and `>(…)` outside single quotes (and `$(` inside double quotes), and
+/// PowerShell `$(…)` (also inside double quotes, where a backtick keeps the string open) and its
+/// `(…)` grouping expression outside quotes. Quoted literals run nothing and yield no body.
+fn active_substitution_bodies(command: &str, powershell: bool) -> Vec<String> {
+    let mut bodies = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut at = 0usize;
+    while at < command.len() {
+        let c = command[at..].chars().next().unwrap_or_default();
+        let step = c.len_utf8();
+        let next = command[at + step..].chars().next();
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    if powershell && next == Some('\'') {
+                        at += step + 1;
+                        continue;
+                    }
+                    quote = None;
+                }
+                at += step;
+            }
+            Some('"') => {
+                if (powershell && c == '`') || (!powershell && c == '\\') {
+                    at += step + next.map_or(0, char::len_utf8);
+                } else if c == '"' {
+                    quote = None;
+                    at += step;
+                } else if c == '$' && next == Some('(') {
+                    let rest_at = at + step + 1;
+                    let (body, consumed) = take_substitution_body(&command[rest_at..], powershell);
+                    bodies.push(body.to_string());
+                    at = rest_at + consumed;
+                } else {
+                    at += step;
+                }
+            }
+            _ => {
+                if (powershell && c == '`') || (!powershell && c == '\\') {
+                    at += step + next.map_or(0, char::len_utf8);
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    at += step;
+                } else if (c == '$' && next == Some('(')) || (!powershell && matches!(c, '<' | '>') && next == Some('(')) || (powershell && c == '(') {
+                    let rest_at = at + step + 1;
+                    let (body, consumed) = take_substitution_body(&command[rest_at..], powershell);
+                    bodies.push(body.to_string());
+                    at = rest_at + consumed;
+                } else {
+                    at += step;
+                }
+            }
+        }
+    }
+    bodies
+}
+
+/// The body of an active substitution whose opening `(` was just read, and the bytes it spans
+/// (including its closing `)` when present). Quotes inside the body are read as at the top level,
+/// so a `)` in quoted text or a nested `(` never ends the body early.
+fn take_substitution_body(rest: &str, powershell: bool) -> (&str, usize) {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    if powershell && chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            Some('"') => {
+                if (powershell && c == '`') || (!powershell && c == '\\') {
+                    chars.next();
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if (powershell && c == '`') || (!powershell && c == '\\') {
+                    chars.next();
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (&rest[..at], at + c.len_utf8());
+                    }
+                }
+            }
+        }
+    }
+    (rest, rest.len())
+}
+
 /// Whether `text` holds an unquoted brace expansion: a `{...}` with a comma or `..` inside.
 fn brace_expands(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
@@ -2386,6 +2488,14 @@ fn word_mentions_an_outside_path(text: &str) -> bool {
 /// glob spelling, or a PowerShell computed string or static method call.
 fn computed_command_spelling(word: &ShellWord, powershell: bool) -> bool {
     if powershell { !is_quoted_powershell_literal(&word.raw) && computes_a_powershell_command(&word.text) } else { brace_or_glob_spelling(&word.raw) }
+}
+
+/// The value a PowerShell parameter word carries after its colon (`-LiteralPath:/home/x`): a
+/// leading `-`, a plain parameter name and `:`. The path checks then read the value instead of
+/// skipping the word as an option.
+fn powershell_parameter_value(word: &str) -> Option<&str> {
+    let (name, value) = word.strip_prefix('-')?.split_once(':')?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) && !value.is_empty()).then_some(value)
 }
 
 /// Whether a word's text plainly reaches outside the project: an absolute or home path, a
@@ -2540,6 +2650,12 @@ fn leading_separator(text: &str) -> bool {
 /// joined and without comments too, adds what isn't a name (`find -delete`, an expanded command).
 fn spells_a_delete(command: &str, powershell: bool) -> bool {
     let joined = command.replace("\\\n", "");
+    // Code inside an active substitution (`$(…)`, `<(…)` or, in PowerShell, a `(…)` group or
+    // `$(…)` in a double-quoted string) is a command of its own: read its body on its own so a
+    // computed program name there is not hidden inside the surrounding argument word.
+    if active_substitution_bodies(command, powershell).iter().any(|body| spells_a_delete(body, powershell)) {
+        return true;
+    }
     // cmd doesn't join a continuation, so the text is read both ways.
     let names = |text: &str| {
         let plain: String = text.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect();
@@ -2903,7 +3019,7 @@ fn expands_a_command_beside_an_outside_word(words: &[ShellWord], powershell: Opt
             })
     };
     let reaches = |word: &ShellWord| {
-        let text = word.text.as_str();
+        let text = if powershell.is_some() { powershell_parameter_value(&word.text).unwrap_or(&word.text) } else { word.text.as_str() };
         text.starts_with(['/', '~']) || text.contains("..") || text.get(1..3).is_some_and(|d| d == ":/" || d == ":\\") || mentions_unc_path(text)
     };
     // As in the lexical check, any assignment or `printf` may set a known name under a spelling
@@ -3091,6 +3207,11 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
     if !text_delete {
         // The build tool checks every command; a command that doesn't delete has nothing to check.
         return false;
+    }
+    // A command inside an active substitution runs in the same folder; judge its body as a
+    // command of its own too (`Write-Output ([IO.File]::Delete('C:/…'))`).
+    if active_substitution_bodies(command, powershell).iter().any(|body| deletes_outside(body, ws, from, escapes, powershell)) {
+        return true;
     }
     if words.iter().any(|word| names_a_runner(&word.text)) {
         // `xargs rm` and `parallel rm` delete what a list names, and the list isn't in the text.
@@ -3288,13 +3409,16 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
             }
         }
         let lower = tok.to_ascii_lowercase();
-        let home = tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
+        // PowerShell's `-Name:value` parameter form carries the path after the colon; the path
+        // checks read the value, not the option name (`-LiteralPath:/home/user/victim.txt`).
+        let path_tok = if powershell { powershell_parameter_value(tok).unwrap_or(tok) } else { tok };
+        let home = path_tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
         if home {
             return true;
         }
         // A UNC path (`\\server\share\…`) reaches another host on every shell, with no drive
         // prefix, `/`, `~` or `..` to mark it.
-        if mentions_unc_path(tok) {
+        if mentions_unc_path(path_tok) {
             return true;
         }
         // A computed command can hold an outside path inside its own word
@@ -3314,9 +3438,11 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
         }
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
-        let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
-        if chain && command_position && !delete_word && !operator && !tok.starts_with('-') && !has_expansion(&tok) && !tok.contains(['>', '<']) {
-            let candidate = if absolute { Some(PathBuf::from(&tok)) } else { cwd.as_ref().map(|base| base.join(&tok)) };
+        let path_tok = path_tok.strip_prefix("/c/").or_else(|| path_tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| path_tok.to_string());
+        let path_tok = path_tok.as_str();
+        let absolute = path_tok.starts_with('/') || path_tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
+        if chain && command_position && !delete_word && !operator && !path_tok.starts_with('-') && !has_expansion(&tok) && !tok.contains(['>', '<']) {
+            let candidate = if absolute { Some(PathBuf::from(path_tok)) } else { cwd.as_ref().map(|base| base.join(path_tok)) };
             if candidate.as_deref().and_then(crate::workspace::real_path).is_some_and(|p| p.is_dir()) {
                 // A bare directory is a command only when the shell's `autocd` is on; where the
                 // next command runs can't be known, so stop trusting the folder.
@@ -3333,12 +3459,12 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
             // comparing the written spelling would check a different file.
             return true;
         }
-        if text_delete && segment_delete && !delete_word && !absolute && !tok.starts_with('-') && !redirection && !cwd_known {
+        if text_delete && segment_delete && !delete_word && !absolute && !path_tok.starts_with('-') && !redirection && !cwd_known {
             // A relative delete after the folder was lost could land anywhere. Without a move,
             // main's rule still applies: a relative path without `..` is inside.
             return true;
         }
-        if tok.contains("..") {
+        if path_tok.contains("..") {
             // A climbing path only names a file for a delete command running in this shell's
             // folder. Another command (`env -C`, `find -execdir`, `source`…) can run it
             // elsewhere, so keep the stricter reading for anything else. Outside a `&&` chain a
@@ -3348,7 +3474,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
                 || !cwd_known
                 || !segment_plain
                 || !segment_first.is_some_and(names_a_delete)
-                || tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')'])
+                || path_tok.contains(['$', '`', '%', '*', '?', '[', ']', '{', '}', '&', ';', '|', '(', ')'])
             {
                 return true;
             }
@@ -3359,28 +3485,28 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
                 None if absolute => Path::new("/"),
                 None => return true,
             };
-            let Some(p) = resolve_as_opened(base, &tok).and_then(|p| crate::workspace::real_path(&p)) else { return true };
+            let Some(p) = resolve_as_opened(base, path_tok).and_then(|p| crate::workspace::real_path(&p)) else { return true };
             if is_root(&p) || !roots.iter().any(|r| inside(r, &p)) {
                 return true;
             }
         } else if absolute
-            || tok.contains(['/', '\\'])
-            || tok.starts_with('.')
-            || (segment_delete && !delete_word && !tok.starts_with('-') && !(!words[i].quoted && tok.contains(['>', '<'])))
+            || path_tok.contains(['/', '\\'])
+            || path_tok.starts_with('.')
+            || (segment_delete && !delete_word && !path_tok.starts_with('-') && !(!words[i].quoted && tok.contains(['>', '<'])))
         {
             // A path that doesn't climb can still leave through a link, and `.`/`./` from the
             // project root deletes the project itself. Follow the links the host can see and
             // compare the real path, for every relative operand a delete command is given. A link
             // to the root is refused even when the delete would remove only the link: the guard
             // can't tell how a shell or system would treat it.
-            if segment_delete && !delete_word && tok.contains(['*', '?', '[', ']', '{', '}']) {
+            if segment_delete && !delete_word && path_tok.contains(['*', '?', '[', ']', '{', '}']) {
                 // A glob can expand through a link the written path doesn't show.
                 return true;
             }
             let candidate = if absolute {
-                Some(PathBuf::from(&tok))
+                Some(PathBuf::from(path_tok))
             } else if cwd_known {
-                cwd.as_ref().map(|base| base.join(&tok))
+                cwd.as_ref().map(|base| base.join(path_tok))
             } else {
                 None
             };
@@ -5810,6 +5936,35 @@ mod tests {
             ("PowerShell", "'[IO.File]::Delete(/home/user/victim.txt)'"),
             ("PowerShell", "[string]::Join(',', @('a', 'b'))"),
             ("PowerShell", "Get-Content '\\\\server\\share\\notes.txt'"),
+        ] {
+            assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
+        }
+    }
+
+    /// A delete hidden inside an active substitution is checked as a command of its own: `$(…)`
+    /// and `<(…)` in a POSIX shell, and a PowerShell `(…)` group or `$(…)` inside a double-quoted
+    /// string (where a backtick keeps the string open). A PowerShell `-Name:value` parameter word
+    /// is read as the path after its colon instead of being skipped as an option. Single-quoted
+    /// text and ordinary arguments stay commands.
+    #[test]
+    fn a_delete_inside_an_active_substitution_or_parameter_value_reaches_outside() {
+        let (_d, w) = ws();
+        let kinds = |tool: &str, cmd: &str| kinds_of(Some(&w), tool, &json!({"command": cmd}));
+        for (tool, cmd) in [
+            ("Bash", "echo $(r{m,} -rf /home/user/victim)"),
+            ("Bash", "echo <(r{m,} -rf /home/user/victim)"),
+            ("PowerShell", "Write-Output ([IO.File]::Delete('/home/user/victim.txt'))"),
+            ("PowerShell", "Write-Output \"pre`\"; $(& ('Rem'+'ove-Item') /home/user/victim.txt)\""),
+            ("PowerShell", "Remove-Item -LiteralPath:/home/user/victim.txt"),
+            ("PowerShell", "& ('Rem'+'ove-Item') -LiteralPath:/home/user/victim.txt"),
+        ] {
+            assert!(kinds(tool, cmd).contains(&ActionKind::DeleteOutside), "{tool}: {cmd}");
+        }
+        for (tool, cmd) in [
+            ("Bash", "echo '$(r{m,} -rf /home/user/victim)'"),
+            ("PowerShell", "Write-Output '$([IO.File]::Delete(\"/home/user/victim.txt\"))'"),
+            ("PowerShell", "Write-Output (Get-Content C:/Users/example.txt)"),
+            ("PowerShell", "Remove-Item -Path:app/file.txt"),
         ] {
             assert_eq!(kinds(tool, cmd), vec![ActionKind::Commands], "{tool}: {cmd}");
         }
