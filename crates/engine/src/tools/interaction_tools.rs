@@ -3481,6 +3481,16 @@ fn shell_words_spoken_in(command: &str, powershell: bool) -> Vec<ShellWord> {
                     raw.push(n);
                 }
             }
+            // PowerShell's escape is a backtick, which also keeps the quote after it
+            // literal (`"pre`"; …"` stays one double-quoted string).
+            Some(Quote::Double) if powershell && c == '`' => {
+                word.push(c);
+                raw.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    raw.push(n);
+                }
+            }
             Some(Quote::AnsiC) if c == '\\' => {
                 word.push(c);
                 raw.push(c);
@@ -5766,6 +5776,9 @@ mod tests {
             ("PowerShell", "[System.IO.Directory]::Delete('C:/Users/victim', $true)"),
             ("PowerShell", "[IO.File]::Delete('/etc/hosts')"),
             ("PowerShell", "\"$([IO.File]::Delete('/etc/hosts'))\""),
+            // A backtick-escaped quote keeps the string open, so the single quotes inside it
+            // are text and the `$(` still runs.
+            ("PowerShell", "\"pre`\"; '$([IO.File]::Delete(\"/home/user/victim.txt\"))' post\""),
             ("PowerShell", "[IO.File]::Delete('C:/Users/my victim.txt')"),
             // A computed program glued after a command operator in the same word.
             ("Bash", "echo hi;r{m,} -rf /home/user/victim"),
